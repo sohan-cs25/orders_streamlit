@@ -4,12 +4,14 @@ Configuration settings for Orders Streamlit App
 
 import os
 from dotenv import load_dotenv
+import streamlit as st
 
 # Load environment variables
 load_dotenv()
 
 # API Configuration
-API_BASE_URL = os.getenv('API_BASE_URL', 'http://localhost:8000')
+API_BASE_URL = st.secrets["API_BASE_URL"]
+# st.write("API base URL:", st.secrets["API_BASE_URL"])
 
 # App Configuration
 APP_NAME = "WhatsApp Order Processing"
@@ -63,10 +65,10 @@ STREAMING_TIMEOUT = 600   # 10 minutes for large files
 # API Endpoints
 API_ENDPOINTS = {
     'auth': {
-        'login': '/api/auth/login/',
-        'signup': '/api/auth/signup/',
-        'verify_token': '/api/auth/verify-token/',
-        'user_profile': '/api/auth/user/',
+        'login': '/auth/login/',
+        'signup': '/auth/signup/',
+        'verify_token': '/auth/verify-token/',
+        'user_profile': '/auth/user/',
     },
     'orders': {
         'chatfiles': '/api/orders/chatfiles/',
