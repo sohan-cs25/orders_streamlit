@@ -1,3 +1,4 @@
 venv-ordersui
 __pycache__/
 UI_IMPROVEMENTS_SUMMARY.md
+.streamlit/secrets.toml
