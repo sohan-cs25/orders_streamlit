@@ -8,8 +8,10 @@ import streamlit as st
 import requests
 import pandas as pd
 import json
+import re
 from datetime import datetime
 import time
+from product_rows import product_row_changed
 from config import API_BASE_URL, API_ENDPOINTS, APP_NAME, APP_ICON, PAGE_ICON, LAYOUT
 
 # Page configuration
@@ -119,6 +121,11 @@ def make_api_request(endpoint: str, method: str = "GET", data: dict = None, file
             else:
                 headers["Content-Type"] = "application/json"
                 return requests.post(url, headers=headers, json=data, timeout=30)
+        elif method == "PATCH":
+            headers["Content-Type"] = "application/json"
+            return requests.patch(url, headers=headers, json=data, timeout=30)
+        elif method == "DELETE":
+            return requests.delete(url, headers=headers, timeout=30)
     except requests.exceptions.ConnectionError:
         st.error("Cannot connect to the backend API. Please ensure the Django server is running on port 8000.")
         return None
@@ -259,8 +266,9 @@ def show_dashboard_page():
     page_options = [
         "📊 Dashboard",
         "📄 Extract Orders",
-        "📂 Manage Files",
-        "📤 Send Order Messages",
+        "🧾 Review Orders",
+        "📂 Legacy: Upload Validated File",
+        "📤 Legacy: Send Validated Orders",
         "💰 Payment Tracking",
         "📈 Analytics"
     ]
@@ -277,14 +285,258 @@ def show_dashboard_page():
         show_dashboard_content()
     elif selected_page == "📄 Extract Orders":
         show_extract_orders_page()
-    elif selected_page == "📂 Manage Files":
+    elif selected_page == "🧾 Review Orders":
+        show_review_orders_page()
+    elif selected_page == "📂 Legacy: Upload Validated File":
         show_manage_files_page()
-    elif selected_page == "📤 Send Order Messages":
+    elif selected_page == "📤 Legacy: Send Validated Orders":
         show_send_messages_page()
     elif selected_page == "💰 Payment Tracking":
         show_payment_tracking_page()
     elif selected_page == "📈 Analytics":
         show_analytics_page()
+
+UNITS = ["kg", "g", "l", "ml", "box", "piece", "packet", "dozen", "bunch"]
+
+
+def rupees(paise):
+    return f"₹{(paise or 0) / 100:,.2f}"
+
+
+def show_review_orders_page():
+    """Review one processed chat file's customer orders, approve them and send payment messages."""
+    st.header("🧾 Review Orders")
+    tab_orders, tab_customers, tab_products = st.tabs(["Orders", "📇 Customer phones", "Products & prices"])
+
+    products_resp = make_api_request(API_ENDPOINTS['orders']['products'])
+    products = products_resp.json() if products_resp is not None and products_resp.status_code == 200 else []
+    product_by_key = {p["key"]: p for p in products}
+    active_keys = [p["key"] for p in products if p["is_active"]]
+
+    with tab_orders:
+        files_resp = make_api_request(API_ENDPOINTS['orders']['processed_files'])
+        if files_resp is None or files_resp.status_code != 200:
+            st.error("Unable to load processed files.")
+            return
+        files = files_resp.json().get('results', [])
+        if not files:
+            st.info("No processed chat files yet. Upload one in 📄 Extract Orders.")
+            return
+        labels = {f"{f['file_name']} ({str(f.get('processed_at', ''))[:16]})": f["id"] for f in files}
+        file_id = labels[st.selectbox("Processed chat file", list(labels))]
+
+        resp = make_api_request(f"{API_ENDPOINTS['orders']['review']}{file_id}/")
+        if resp is None or resp.status_code != 200:
+            st.error("Unable to load orders for this file.")
+            return
+        data = resp.json()
+        s = data["summary"]
+        cols = st.columns(6)
+        cols[0].metric("Orders", s["orders"])
+        cols[1].metric("⚠️ Need review", s["needs_review"])
+        cols[2].metric("Approved", s["approved"])
+        cols[3].metric("Sent", s["sent"])
+        cols[4].metric("Failed", s["failed"])
+        cols[5].metric("Total", rupees(s["total_paise"]))
+
+        b1, b2, b3 = st.columns(3)
+        if b1.button("✅ Approve all clean orders", use_container_width=True):
+            r = make_api_request(f"{API_ENDPOINTS['orders']['review']}{file_id}/approve/", "POST", {"all_clean": True})
+            if r is not None and r.status_code == 200:
+                st.success(f"Approved {len(r.json()['approved'])} orders")
+                st.rerun()
+        confirm = b2.checkbox("I have reviewed the approved orders")
+        if b2.button("📤 Send approved orders", use_container_width=True, disabled=not confirm):
+            r = make_api_request(f"{API_ENDPOINTS['orders']['review']}{file_id}/send/", "POST", {})
+            if r is not None and r.status_code == 200:
+                st.success(f"Queued {r.json()['queued']} payment messages (sent 2 seconds apart).")
+            elif r is not None:
+                st.error(r.json().get("error", "Could not queue messages"))
+        if b3.button("🔄 Refresh", use_container_width=True):
+            st.rerun()
+
+        seller_msgs = data.get("seller_messages", [])
+        if seller_msgs:
+            with st.expander(f"📢 Seller messages ({len(seller_msgs)}): price lists, out of stock, delivery notes"):
+                show_chat_messages(seller_msgs, with_sender=True)
+
+        only_flagged = st.toggle("Needs review only", value=False)
+        for order in data["orders"]:
+            if only_flagged and not order["needs_review"]:
+                continue
+            show_review_order(order, file_id, product_by_key, active_keys)
+
+        unordered = data.get("unordered_messages", [])
+        if unordered:
+            st.subheader(f"💬 Messages from customers with no order ({len(unordered)})")
+            st.caption("Check these: a photo of a list, a question, or an order the AI could not read.")
+            show_chat_messages(unordered, with_sender=True)
+
+    with tab_customers:
+        show_customers_editor()
+
+    with tab_products:
+        show_products_editor(products)
+
+
+def _md(text):
+    """Escape Markdown so chat text is shown as written."""
+    return re.sub(r"([\\`*_{}\[\]()#+\-.!|>~<])", r"\\\1", str(text)).replace("\n", "  \n")
+
+
+def show_chat_messages(messages, with_sender=False):
+    for m in messages:
+        mark = "✅ " if m.get("used") else ""
+        who = f"**{_md(m['sender'])}** · " if with_sender else ""
+        st.markdown(f"{mark}<span style='color:gray'>{_md(m['date'])} {_md(m['time'])}</span> · {who}{_md(m['text'])}",
+                    unsafe_allow_html=True)
+
+
+def show_customers_editor():
+    st.caption("Flat → phone number. Orders whose chat shows only a contact name get their phone from here. "
+               "Phones you type on an order are saved here automatically.")
+    resp = make_api_request(API_ENDPOINTS['orders']['customers'])
+    contacts = resp.json() if resp is not None and resp.status_code == 200 else []
+    df = pd.DataFrame(contacts, columns=["id", "flat", "phone", "name"])
+    edited = st.data_editor(
+        df, key="customers_editor", num_rows="dynamic", use_container_width=True, hide_index=True,
+        disabled=["id"],
+        column_config={"flat": st.column_config.TextColumn("Flat / house", help="e.g. C-234 or 182"),
+                       "phone": st.column_config.TextColumn("Phone", help="10 digits, or 91 + 10 digits"),
+                       "name": st.column_config.TextColumn("Name (optional)")},
+    )
+    if st.button("💾 Save customer phones"):
+        original = {c["id"]: c for c in contacts}
+        kept, errors, filled = set(), 0, 0
+        for _, r in edited.iterrows():
+            if not isinstance(r["flat"], str) or not r["flat"].strip():
+                continue
+            body = {"flat": r["flat"], "phone": str(r["phone"] or ""),
+                    "name": r["name"] if isinstance(r["name"], str) else ""}
+            if pd.isna(r["id"]):
+                resp = make_api_request(API_ENDPOINTS['orders']['customers'], "POST", body)
+            else:
+                cid = int(r["id"])
+                kept.add(cid)
+                old = original.get(cid, {})
+                if all(str(old.get(k) or "") == str(v or "") for k, v in body.items()):
+                    continue
+                resp = make_api_request(f"{API_ENDPOINTS['orders']['customers']}{cid}/", "PATCH", body)
+            if resp is None or resp.status_code not in (200, 201):
+                errors += 1
+                st.error(f"{r['flat']}: {resp.json() if resp is not None else 'no response'}")
+            else:
+                filled += resp.json().get("orders_filled", 0)
+        for cid in set(original) - kept:
+            resp = make_api_request(f"{API_ENDPOINTS['orders']['customers']}{cid}/", "DELETE")
+            if resp is None or resp.status_code != 204:
+                errors += 1
+        if not errors:
+            st.success(f"Saved. Filled the phone on {filled} waiting order(s).")
+            st.rerun()
+
+
+def show_review_order(order, file_id, product_by_key, active_keys):
+    oid = order["id"]
+    title = (f"{'⚠️ ' if order['needs_review'] else ''}{order['customer_name'] or order['number']} — "
+             f"{rupees(order['total_paise'])} — {order['review_status']} / {order['status']}")
+    with st.expander(title, expanded=order["needs_review"] and order["status"] == "pending"):
+        if order["blocking_issues"]:
+            st.warning("Cannot approve: " + ", ".join(order["blocking_issues"]))
+        if order["review_flags"]:
+            st.caption("Flags: " + ", ".join(order["review_flags"]))
+        if order.get("messages"):
+            st.markdown("**💬 From the chat** (✅ = the order's items came from this message)")
+            show_chat_messages(order["messages"])
+        editable = order["status"] == "pending"
+
+        c1, c2 = st.columns(2)
+        number = c1.text_input("Phone (e.g. 919800000001)", order["number"], key=f"num_{oid}", disabled=not editable)
+        address = c2.text_input("Address", order["address"], key=f"addr_{oid}", disabled=not editable)
+
+        lines_df = pd.DataFrame([{
+            "product": l["product"], "name": l["name"],
+            "quantity": float(l["quantity"]) if l["quantity"] is not None else None,
+            "unit": l["unit"] or None, "line total": rupees(l["line_total_paise"]),
+            "flags": ", ".join(l["flags"]),
+        } for l in order["lines"]], columns=["product", "name", "quantity", "unit", "line total", "flags"])
+        edited = st.data_editor(
+            lines_df, key=f"lines_{oid}", num_rows="dynamic" if editable else "fixed",
+            disabled=not editable or ["line total", "flags"], use_container_width=True,
+            column_config={
+                "product": st.column_config.SelectboxColumn("Product", options=active_keys),
+                "unit": st.column_config.SelectboxColumn("Unit", options=UNITS),
+                "quantity": st.column_config.NumberColumn("Quantity", min_value=0.0, step=0.25),
+            },
+        )
+        if not editable:
+            return
+
+        a, b, c = st.columns(3)
+        if a.button("💾 Save", key=f"save_{oid}", use_container_width=True):
+            lines = []
+            for _, r in edited.iterrows():
+                key = r["product"] if isinstance(r["product"], str) and r["product"] else None
+                name = product_by_key[key]["name"] if key else (r["name"] or "")
+                if not name:
+                    continue
+                qty = r["quantity"]
+                lines.append({"product": key, "name": name,
+                              "quantity": None if pd.isna(qty) else str(qty),
+                              "unit": r["unit"] if isinstance(r["unit"], str) else ""})
+            resp = make_api_request(f"{API_ENDPOINTS['orders']['review']}orders/{oid}/", "PATCH",
+                                    {"number": number, "address": address, "lines": lines})
+            if resp is not None and resp.status_code == 200:
+                st.rerun()
+            elif resp is not None:
+                st.error(resp.json())
+        if b.button("✅ Approve", key=f"approve_{oid}", use_container_width=True):
+            if (number, address) != (order["number"], order["address"]):
+                make_api_request(f"{API_ENDPOINTS['orders']['review']}orders/{oid}/", "PATCH",
+                                 {"number": number, "address": address})
+            r = make_api_request(f"{API_ENDPOINTS['orders']['review']}{file_id}/approve/", "POST",
+                                 {"order_ids": [oid]})
+            if r is not None and r.status_code == 200 and r.json()["approved"]:
+                st.rerun()
+            elif r is not None and r.status_code == 200 and r.json()["refused"]:
+                st.error("Cannot approve: " + ", ".join(r.json()["refused"][0]["issues"]))
+        if c.button("🚫 Reject", key=f"reject_{oid}", use_container_width=True):
+            make_api_request(f"{API_ENDPOINTS['orders']['review']}orders/{oid}/", "PATCH", {"review_status": "rejected"})
+            st.rerun()
+
+
+def show_products_editor(products):
+    st.caption("Prices used for every order line. Price is in rupees per unit.")
+    df = pd.DataFrame(products, columns=["id", "key", "name", "price", "price_unit", "is_active"])
+    edited = st.data_editor(
+        df, key="products_editor", num_rows="dynamic", use_container_width=True,
+        disabled=["id"], hide_index=True,
+        column_config={
+            "price_unit": st.column_config.SelectboxColumn("Unit", options=UNITS),
+            "price": st.column_config.NumberColumn("Price (₹)", min_value=0.0, step=1.0),
+            "key": st.column_config.TextColumn("Key (snake_case)"),
+        },
+    )
+    if st.button("💾 Save products"):
+        errors = 0
+        original = {p["id"]: p for p in products}
+        for _, r in edited.iterrows():
+            body = {"key": r["key"], "name": r["name"], "price": str(r["price"]),
+                    "price_unit": r["price_unit"], "is_active": bool(r["is_active"]) if pd.notna(r["is_active"]) else True}
+            if pd.isna(r["id"]):
+                resp = make_api_request(API_ENDPOINTS['orders']['products'], "POST", body)
+            else:
+                old = original.get(int(r["id"]), {})
+                if not product_row_changed(old, body):
+                    continue
+                resp = make_api_request(f"{API_ENDPOINTS['orders']['products']}{int(r['id'])}/", "PATCH", body)
+            if resp is None or resp.status_code not in (200, 201):
+                errors += 1
+                st.error(f"{r['name']}: {resp.json() if resp is not None else 'no response'}")
+        if not errors:
+            st.success("Products saved")
+            st.rerun()
+
 
 def show_dashboard_content():
     """Display dashboard metrics"""
@@ -468,7 +720,12 @@ def show_extract_orders_page():
                                             with col3:
                                                 st.metric("Processing Time", "Complete")
 
-                                            # Download button
+                                            st.success(
+                                                "✅ Orders are ready. Open **🧾 Review Orders** in the sidebar to "
+                                                "check flagged orders, approve them and send payment messages."
+                                            )
+
+                                            # Download button (optional: the raw per-message sheet for reference)
                                             if st.button("📥 Download Processed File", use_container_width=True):
                                                 download_response = make_api_request(
                                                     f"{API_ENDPOINTS['orders']['processed_files']}{latest_file['id']}/download/"
@@ -685,112 +942,49 @@ def show_send_messages_page():
                             export_option = st.selectbox("📥 Export", ["Choose format...", "CSV", "Excel"])
                             if export_option != "Choose format...":
                                 if export_option == "CSV":
-                                    export_url = f"{API_BASE_URL}/api/orders/orders/export_csv/?validated_file={file_id}"
+                                    export_url = f"{API_BASE_URL}/orders/orders/export_csv/?validated_file={file_id}"
                                     st.markdown(f"[📥 Download CSV]({export_url})")
                                 else:
-                                    export_url = f"{API_BASE_URL}/api/orders/orders/export_excel/?validated_file={file_id}"
+                                    export_url = f"{API_BASE_URL}/orders/orders/export_excel/?validated_file={file_id}"
                                     st.markdown(f"[📥 Download Excel]({export_url})")
 
                 # Message sending section
-                col1, col2 = st.columns(2)
-
-                with col1:
-                    template_name = st.text_input(
-                        "WhatsApp Template Name",
-                        value="sample_order_details",
-                        help="Approved WhatsApp Business template name"
-                    )
-
-                with col2:
-                    delay_seconds = st.slider(
-                        "Delay between messages (seconds)",
-                        min_value=1.0,
-                        max_value=10.0,
-                        value=2.0,
-                        step=0.5,
-                        help="Time delay between sending messages"
-                    )
+                st.caption("Messages use the sample_order_details template and go out every 2 seconds "
+                           "in the background. Sending again only picks up orders that are still pending.")
 
                 if st.button("📤 Send Order Messages", type="primary", use_container_width=True):
-                    # Extract orders first if not done
+                    # Extract orders first if not done (a file already extracted is fine)
                     extract_response = make_api_request(
                         f"{API_ENDPOINTS['orders']['validated_files']}{file_id}/extract_orders/",
                         method="POST"
                     )
+                    extracted = extract_response is not None and extract_response.status_code == 200
+                    already = (extract_response is not None and extract_response.status_code == 400
+                               and "already" in extract_response.json().get('error', ''))
 
-                    if extract_response and extract_response.status_code == 200:
-                        extract_data = extract_response.json()
-                        orders_extracted = extract_data.get('orders_extracted', 0)
+                    if extracted or already:
+                        if extracted:
+                            st.success(f"✅ Extracted {extract_response.json().get('orders_extracted', 0)} orders")
 
-                        st.success(f"✅ Extracted {orders_extracted} orders successfully!")
-
-                        if orders_extracted > 0:
-                            # Show time estimation
-                            estimated_time = orders_extracted * 2  # 2 seconds per message
-                            st.info(f"⏱️ Estimated sending time: ~{estimated_time} seconds ({estimated_time//60}m {estimated_time%60}s)")
-
-                            # Send messages using new synchronous endpoint
-                            progress_bar = st.progress(0)
-                            status_text = st.empty()
-
-                            status_text.text("📤 Sending WhatsApp messages (2-second delay between messages)...")
-
-                            # Call the new send messages endpoint
-                            send_response = make_api_request(
-                                f"{API_ENDPOINTS['orders']['send_messages']}",
-                                method="POST",
-                                data={'validated_file_id': file_id}
-                            )
-
-                            progress_bar.progress(1.0)
-
-                            if send_response and send_response.status_code == 200:
-                                send_data = send_response.json()
-
-                                st.success("✅ Messages sent successfully!")
-
-                                # Show summary
-                                col1, col2, col3 = st.columns(3)
-                                with col1:
-                                    st.metric("📤 Total Orders", send_data.get('total_orders', 0))
-                                with col2:
-                                    st.metric("✅ Sent", send_data.get('sent_count', 0))
-                                with col3:
-                                    st.metric("❌ Failed", send_data.get('failed_count', 0))
-
-                                st.info(f"⏱️ Total time: {send_data.get('total_time_seconds', 0)} seconds")
-
-                                # Show detailed results
-                                if send_data.get('results'):
-                                    st.subheader("📋 Detailed Results")
-
-                                    results_df = pd.DataFrame(send_data['results'])
-
-                                    # Format the display
-                                    display_df = results_df[['order_id', 'number', 'status']].copy()
-                                    display_df.columns = ['Order ID', 'Phone Number', 'Status']
-
-                                    # Add status icons
-                                    display_df['Status'] = display_df['Status'].apply(
-                                        lambda x: f"✅ {x}" if x == 'sent' else f"❌ {x}"
-                                    )
-
-                                    st.dataframe(display_df, use_container_width=True)
-
-                            else:
-                                error_msg = "Failed to send messages"
-                                if send_response:
-                                    error_data = send_response.json()
-                                    error_msg = error_data.get('error', error_msg)
-                                st.error(f"❌ {error_msg}")
+                        send_response = make_api_request(
+                            f"{API_ENDPOINTS['orders']['send_messages']}",
+                            method="POST",
+                            data={'validated_file_id': file_id}
+                        )
+                        if send_response is not None and send_response.status_code == 202:
+                            send_data = send_response.json()
+                            secs = send_data.get('estimated_seconds', 0)
+                            st.success(f"📤 Queued {send_data.get('queued', 0)} messages. They will all be out "
+                                       f"in about {secs // 60}m {secs % 60}s; press 🔄 Refresh Status to follow progress.")
                         else:
-                            st.warning("⚠️ No orders found to send messages for")
-
+                            error_msg = "Failed to queue messages"
+                            if send_response is not None:
+                                error_msg = send_response.json().get('error', error_msg)
+                            st.error(f"❌ {error_msg}")
                     else:
                         error_msg = "Failed to extract orders from validated file"
-                        if extract_response:
-                            error_data = extract_response.json()
-                            error_msg = error_data.get('error', error_msg)
+                        if extract_response is not None:
+                            error_msg = extract_response.json().get('error', error_msg)
                         st.error(f"❌ {error_msg}")
         else:
             st.info("No validated files found. Please validate some orders first.")

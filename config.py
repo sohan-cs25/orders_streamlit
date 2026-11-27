@@ -77,6 +77,9 @@ API_ENDPOINTS = {
         'analytics': '/api/orders/analytics/',
         'process_stream': '/api/orders/process-stream/',
         'send_messages': '/api/orders/send-messages/',
+        'review': '/orders/review/',
+        'products': '/orders/products/',
+        'customers': '/orders/customers/',
     }
 }
 
